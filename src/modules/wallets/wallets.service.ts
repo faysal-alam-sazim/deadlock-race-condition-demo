@@ -1,104 +1,138 @@
 import { Injectable, Logger, NotFoundException, BadRequestException } from "@nestjs/common";
 
+import { EntityManager, LockMode } from "@mikro-orm/postgresql";
+
 import { WalletsRepository } from "./wallets.repository";
+import { Wallet } from "@/common/entities/wallets.entity";
 
 @Injectable()
 export class WalletsService {
   private readonly logger = new Logger(WalletsService.name);
 
-  constructor(private readonly walletsRepository: WalletsRepository) {}
+  constructor(
+    private readonly walletsRepository: WalletsRepository,
+    private readonly em: EntityManager,
+  ) {}
 
   /**
-   * RACE CONDITION: Read-Modify-Write without locking
-   * Multiple concurrent deposits will read the same balance and overwrite each other
+   * FIXED: Using Pessimistic Locking (SELECT ... FOR UPDATE)
+   * This locks the row until the transaction completes, preventing race conditions
    */
-  async deposit(walletId: number, amount: number) {
+  deposit(walletId: number, amount: number) {
     this.logger.log(`[DEPOSIT START] WalletId: ${walletId}, Amount: ${amount}`);
 
     if (amount <= 0) {
       throw new BadRequestException("Amount must be positive");
     }
 
-    // STEP 1: Read wallet (no lock)
-    const wallet = await this.walletsRepository.findOne({ id: walletId });
+    // Wrap in transaction with pessimistic lock
+    return this.em.transactional(async (em) => {
+      this.logger.log(`[DEPOSIT] Acquiring lock on wallet ${walletId}`);
 
-    if (!wallet) {
-      throw new NotFoundException(`Wallet ${walletId} not found`);
-    }
+      // SELECT ... FOR UPDATE - locks the row for this transaction
+      const wallet = await em.findOne(
+        Wallet,
+        { id: walletId },
+        {
+          lockMode: LockMode.PESSIMISTIC_WRITE, // This creates SELECT ... FOR UPDATE
+          populate: false,
+        },
+      );
 
-    const currentBalance = Number(wallet.balance);
-    this.logger.log(`[DEPOSIT READ] WalletId: ${walletId}, Current Balance: ${currentBalance}`);
+      if (!wallet) {
+        throw new NotFoundException(`Wallet ${walletId} not found`);
+      }
 
-    // STEP 2: Simulate some processing time (makes race condition more likely)
-    await this.simulateProcessing();
+      const currentBalance = Number(wallet.balance);
+      this.logger.log(`[DEPOSIT LOCKED] WalletId: ${walletId}, Balance: ${currentBalance}`);
 
-    // STEP 3: Calculate new balance based on OLD data
-    const newBalance = currentBalance + amount;
-    this.logger.log(`[DEPOSIT CALCULATE] WalletId: ${walletId}, New Balance: ${newBalance}`);
+      // Simulate processing (other transactions will wait here)
+      await this.simulateProcessing();
 
-    // STEP 4: Write back (this will overwrite concurrent updates)
-    wallet.balance = newBalance;
-    await this.walletsRepository.getEntityManager().flush();
+      // Update balance
+      const newBalance = currentBalance + amount;
+      wallet.balance = newBalance;
 
-    this.logger.log(`[DEPOSIT COMPLETE] WalletId: ${walletId}, Final Balance: ${wallet.balance}`);
+      this.logger.log(`[DEPOSIT] Updating balance to ${newBalance}`);
 
-    return {
-      walletId: wallet.id,
-      balance: wallet.balance,
-      message: "Deposit successful",
-    };
+      // Flush changes (commit happens automatically at end of transactional)
+      await em.flush();
+
+      this.logger.log(`[DEPOSIT COMPLETE] WalletId: ${walletId}, Final Balance: ${wallet.balance}`);
+
+      return {
+        walletId: wallet.id,
+        balance: wallet.balance,
+        message: "Deposit successful",
+      };
+    });
   }
 
   /**
-   * RACE CONDITION: Insufficient balance check can be bypassed
-   * Multiple withdrawals can all pass the balance check before any completes
+   * FIXED: Using Pessimistic Locking
+   * Prevents multiple withdrawals from bypassing balance check
    */
-  async withdraw(walletId: number, amount: number) {
+  withdraw(walletId: number, amount: number) {
     this.logger.log(`[WITHDRAW START] WalletId: ${walletId}, Amount: ${amount}`);
 
     if (amount <= 0) {
       throw new BadRequestException("Amount must be positive");
     }
 
-    // STEP 1: Read wallet (no lock)
-    const wallet = await this.walletsRepository.findOne({ id: walletId });
+    return this.em.transactional(async (em) => {
+      this.logger.log(`[WITHDRAW] Acquiring lock on wallet ${walletId}`);
 
-    if (!wallet) {
-      throw new NotFoundException(`Wallet ${walletId} not found`);
-    }
+      // Lock the row
+      const wallet = await em.findOne(
+        Wallet,
+        { id: walletId },
+        {
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+          populate: false,
+        },
+      );
 
-    const currentBalance = Number(wallet.balance);
-    this.logger.log(`[WITHDRAW READ] WalletId: ${walletId}, Current Balance: ${currentBalance}`);
+      if (!wallet) {
+        throw new NotFoundException(`Wallet ${walletId} not found`);
+      }
 
-    // STEP 2: Check balance (RACE CONDITION: multiple requests can all pass this check)
-    if (currentBalance < amount) {
-      throw new BadRequestException("Insufficient balance");
-    }
+      const currentBalance = Number(wallet.balance);
+      this.logger.log(`[WITHDRAW LOCKED] WalletId: ${walletId}, Balance: ${currentBalance}`);
 
-    // STEP 3: Simulate processing
-    await this.simulateProcessing();
+      // Check balance (now safe because row is locked)
+      if (currentBalance < amount) {
+        this.logger.log(`[WITHDRAW REJECTED] Insufficient balance`);
+        throw new BadRequestException("Insufficient balance");
+      }
 
-    // STEP 4: Calculate and write (can cause negative balance)
-    const newBalance = currentBalance - amount;
-    this.logger.log(`[WITHDRAW CALCULATE] WalletId: ${walletId}, New Balance: ${newBalance}`);
+      // Simulate processing
+      await this.simulateProcessing();
 
-    wallet.balance = newBalance;
-    await this.walletsRepository.getEntityManager().flush();
+      // Update balance
+      const newBalance = currentBalance - amount;
+      wallet.balance = newBalance;
 
-    this.logger.log(`[WITHDRAW COMPLETE] WalletId: ${walletId}, Final Balance: ${wallet.balance}`);
+      this.logger.log(`[WITHDRAW] Updating balance to ${newBalance}`);
 
-    return {
-      walletId: wallet.id,
-      balance: wallet.balance,
-      message: "Withdrawal successful",
-    };
+      await em.flush();
+
+      this.logger.log(
+        `[WITHDRAW COMPLETE] WalletId: ${walletId}, Final Balance: ${wallet.balance}`,
+      );
+
+      return {
+        walletId: wallet.id,
+        balance: wallet.balance,
+        message: "Withdrawal successful",
+      };
+    });
   }
 
   /**
-   * DEADLOCK POTENTIAL: Locking wallets in different orders
-   * Transfer A->B and B->A simultaneously can cause deadlock
+   * FIXED: Deadlock Prevention using Ordered Locking
+   * Always acquire locks in the same order (by ID) to prevent circular wait
    */
-  async transfer(fromWalletId: number, toWalletId: number, amount: number) {
+  transfer(fromWalletId: number, toWalletId: number, amount: number) {
     this.logger.log(`[TRANSFER START] From: ${fromWalletId}, To: ${toWalletId}, Amount: ${amount}`);
 
     if (amount <= 0) {
@@ -109,63 +143,88 @@ export class WalletsService {
       throw new BadRequestException("Cannot transfer to the same wallet");
     }
 
-    // DEADLOCK: Loading wallets in parameter order can cause circular wait
-    // Transaction 1: locks wallet A, tries to lock wallet B
-    // Transaction 2: locks wallet B, tries to lock wallet A
+    return this.em.transactional(async (em) => {
+      // CRITICAL: Lock wallets in ascending order by ID to prevent deadlock
+      const [firstId, secondId] =
+        fromWalletId < toWalletId ? [fromWalletId, toWalletId] : [toWalletId, fromWalletId];
 
-    this.logger.log(`[TRANSFER] Attempting to load wallet ${fromWalletId}`);
-    const fromWallet = await this.walletsRepository.findOne({ id: fromWalletId });
+      this.logger.log(`[TRANSFER] Locking wallets in order: ${firstId}, then ${secondId}`);
 
-    if (!fromWallet) {
-      throw new NotFoundException(`Source wallet ${fromWalletId} not found`);
-    }
+      // Lock first wallet
+      this.logger.log(`[TRANSFER] Acquiring lock on wallet ${firstId}`);
+      const firstWallet = await em.findOne(
+        Wallet,
+        { id: firstId },
+        {
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+          populate: false,
+        },
+      );
 
-    this.logger.log(`[TRANSFER] Locked wallet ${fromWalletId}, Balance: ${fromWallet.balance}`);
+      if (!firstWallet) {
+        throw new NotFoundException(`Wallet ${firstId} not found`);
+      }
 
-    // Delay increases chance of deadlock
-    await this.simulateProcessing();
+      this.logger.log(`[TRANSFER] Locked wallet ${firstId}, Balance: ${firstWallet.balance}`);
 
-    this.logger.log(`[TRANSFER] Attempting to load wallet ${toWalletId}`);
-    const toWallet = await this.walletsRepository.findOne({ id: toWalletId });
+      // Lock second wallet (no deadlock because always same order)
+      this.logger.log(`[TRANSFER] Acquiring lock on wallet ${secondId}`);
+      const secondWallet = await em.findOne(
+        Wallet,
+        { id: secondId },
+        {
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+          populate: false,
+        },
+      );
 
-    if (!toWallet) {
-      throw new NotFoundException(`Destination wallet ${toWalletId} not found`);
-    }
+      if (!secondWallet) {
+        throw new NotFoundException(`Wallet ${secondId} not found`);
+      }
 
-    this.logger.log(`[TRANSFER] Locked wallet ${toWalletId}, Balance: ${toWallet.balance}`);
+      this.logger.log(`[TRANSFER] Locked wallet ${secondId}, Balance: ${secondWallet.balance}`);
 
-    // Check balance
-    const fromBalance = Number(fromWallet.balance);
-    if (fromBalance < amount) {
-      throw new BadRequestException("Insufficient balance in source wallet");
-    }
+      // Now determine which is from/to
+      const fromWallet = firstId === fromWalletId ? firstWallet : secondWallet;
+      const toWallet = firstId === toWalletId ? firstWallet : secondWallet;
 
-    // Perform transfer
-    fromWallet.balance = fromBalance - amount;
-    toWallet.balance = Number(toWallet.balance) + amount;
+      // Simulate processing
+      await this.simulateProcessing();
 
-    this.logger.log(
-      `[TRANSFER] Updating balances - From: ${fromWallet.balance}, To: ${toWallet.balance}`,
-    );
+      // Check balance
+      const fromBalance = Number(fromWallet.balance);
+      if (fromBalance < amount) {
+        this.logger.log(`[TRANSFER REJECTED] Insufficient balance in wallet ${fromWalletId}`);
+        throw new BadRequestException("Insufficient balance in source wallet");
+      }
 
-    await this.walletsRepository.getEntityManager().flush();
+      // Perform transfer
+      fromWallet.balance = fromBalance - amount;
+      toWallet.balance = Number(toWallet.balance) + amount;
 
-    this.logger.log(`[TRANSFER COMPLETE] From: ${fromWalletId}, To: ${toWalletId}`);
+      this.logger.log(
+        `[TRANSFER] Updating balances - Wallet ${fromWalletId}: ${fromWallet.balance}, Wallet ${toWalletId}: ${toWallet.balance}`,
+      );
 
-    return {
-      fromWalletId: fromWallet.id,
-      toWalletId: toWallet.id,
-      fromBalance: fromWallet.balance,
-      toBalance: toWallet.balance,
-      message: "Transfer successful",
-    };
+      await em.flush();
+
+      this.logger.log(`[TRANSFER COMPLETE] From: ${fromWalletId}, To: ${toWalletId}`);
+
+      return {
+        fromWalletId: fromWallet.id,
+        toWalletId: toWallet.id,
+        fromBalance: fromWallet.balance,
+        toBalance: toWallet.balance,
+        message: "Transfer successful",
+      };
+    });
   }
 
   /**
-   * Simulates processing delay to increase likelihood of race conditions
+   * Simulates processing delay
    */
   private simulateProcessing(): Promise<void> {
-    const delay = Math.floor(Math.random() * 50) + 20; // 20-70ms delay
+    const delay = Math.floor(Math.random() * 50) + 20;
     return new Promise((resolve) => setTimeout(resolve, delay));
   }
 }

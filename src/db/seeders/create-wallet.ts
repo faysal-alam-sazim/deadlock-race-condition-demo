@@ -10,7 +10,7 @@ export class CreateWalletSeeder extends Seeder {
 
     const wallet = em.create(Wallet, {
       user,
-      balance: 1000,
+      balance: 100,
     });
 
     em.persist(wallet);
@@ -19,7 +19,7 @@ export class CreateWalletSeeder extends Seeder {
 
     const secondWallet = em.create(Wallet, {
       user: secondUser,
-      balance: 1000,
+      balance: 100,
     });
 
     em.persist(secondWallet);

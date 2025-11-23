@@ -90,7 +90,7 @@ async function demoConcurrentWithdrawals(walletId: number) {
   log("cyan", "DEMO 2: CONCURRENT WITHDRAWALS - OVERDRAFT");
   log("cyan", "=".repeat(70));
 
-  const withdrawAmount = 30;
+  const withdrawAmount = 70;
   const numberOfWithdrawals = 5;
 
   log("yellow", `\nWallet ID: ${walletId}`);
