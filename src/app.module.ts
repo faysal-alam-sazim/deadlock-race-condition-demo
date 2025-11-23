@@ -1,4 +1,5 @@
-import { Logger, MiddlewareConsumer, Module } from "@nestjs/common";
+import type { MiddlewareConsumer } from "@nestjs/common";
+import { Logger, Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
 
 import { MikroOrmModule } from "@mikro-orm/nestjs";
@@ -20,6 +21,7 @@ import { RolesModule } from "./modules/roles/roles.module";
 import { UserProfilesModule } from "./modules/user-profiles/user-profiles.module";
 import { UsersModule } from "./modules/users/users.module";
 import { VerificationRequestsModule } from "./modules/verification-requests/verification-requests.module";
+import { WalletsModule } from "./modules/wallets/wallets.module";
 import { WebsocketExampleModule } from "./modules/websocket-example/websocket-example.module";
 import { PermissionsModule } from "./permissions/permissions.module";
 
@@ -59,6 +61,7 @@ import { PermissionsModule } from "./permissions/permissions.module";
     DocumentSigningModule,
     VerificationRequestsModule,
     PermissionsModule,
+    WalletsModule,
   ],
   controllers: [],
   providers: [Logger],
